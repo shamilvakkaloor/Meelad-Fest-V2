@@ -1,0 +1,275 @@
+rules_version = '2';
+
+// ══════════════════════════════════════════════════════════════════════
+//  Fest Tabulation — Security Rules
+//
+//  There is no server in this app. These rules ARE the permission system:
+//  every restriction in the interface is backed by a rule here, and the
+//  interface hiding a button is only cosmetic. If you change one, change
+//  the other.
+//
+//  Paste this whole file into Firebase console → Firestore → Rules → Publish.
+// ══════════════════════════════════════════════════════════════════════
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Identity helpers ─────────────────────────────────────────────
+    function signedIn() {
+      return request.auth != null;
+    }
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function role() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        ? profile().role : "public";
+    }
+    function refId() {
+      return profile().refId;
+    }
+    function isAdmin()   { return role() == "admin"; }
+    function isCoAdmin() { return role() == "coAdmin"; }
+    function isStaff()   { return isAdmin() || isCoAdmin(); }
+    function isJudge()   { return role() == "judge"; }
+    function isHouse()   { return role() == "house"; }
+
+    // The fest has not been created yet. Only true once, during first-run
+    // setup — writing config/festSettings closes this window for good.
+    function inBootstrap() {
+      return !exists(/databases/$(database)/documents/config/festSettings);
+    }
+
+    function settings() {
+      return get(/databases/$(database)/documents/config/festSettings).data;
+    }
+    function limits() {
+      return get(/databases/$(database)/documents/config/participantLimits).data;
+    }
+    function eventDoc(eventId) {
+      return get(/databases/$(database)/documents/events/$(eventId)).data;
+    }
+    function assignedToEvent(eventId) {
+      return exists(/databases/$(database)/documents/judgeAssignments/$(eventId + "_" + request.auth.uid));
+    }
+
+    // ── Configuration ────────────────────────────────────────────────
+    // Public read: the home page needs the fest name, House Managers need
+    // the limits, judges need the score scale. None of it is sensitive.
+    match /config/{docId} {
+      allow read: if true;
+      allow write: if isAdmin()
+                   || (inBootstrap() && signedIn())
+                   // Co-Admins may flip the schedule visibility toggle, and
+                   // staff reserve chest / event numbers from the counters.
+                   || (isCoAdmin() && docId == "festSettings"
+                       && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["scheduleVisible"]))
+                   || (isStaff() && docId == "counters");
+    }
+
+    match /pointsConfig/{classId} {
+      allow read: if true;
+      allow write: if isAdmin() || (inBootstrap() && signedIn());
+    }
+
+    // ── Accounts ─────────────────────────────────────────────────────
+    // The role document is the whole authorisation system. A user may read
+    // their own and nothing else; only an Admin may write any of them.
+    match /users/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow create: if isAdmin()
+                    || (inBootstrap() && request.auth.uid == uid && request.resource.data.role == "admin");
+      allow update, delete: if isAdmin();
+    }
+
+    // Names shown in the login dropdown. Public by necessity, and harmless:
+    // it holds no password material of any kind.
+    match /loginDirectory/{slug} {
+      allow read: if true;
+      allow write: if isAdmin() || (inBootstrap() && signedIn());
+    }
+
+    match /houses/{houseId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /judges/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /coAdmins/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /categories/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ── Events, venues, schedule ─────────────────────────────────────
+    match /events/{eventId} {
+      allow read: if true;
+      allow write: if isStaff();
+      match /{sub=**} {
+        allow read: if true;
+        allow write: if isStaff();
+      }
+    }
+
+    match /venues/{venueId} {
+      allow read: if true;
+      allow write: if isStaff();
+      match /slots/{slotId} {
+        allow read: if true;
+        allow write: if isStaff();
+      }
+    }
+
+    // ── Participants ─────────────────────────────────────────────────
+    // Publicly readable because the lookup page searches them by chest
+    // number and name. Only staff may create or edit.
+    //
+    // The one exception: a House Manager registering an entry has to bump
+    // that participant's event counters. They may change eventCounts and
+    // nothing else, and the overall maximum is checked here as well as in
+    // the app, so a hand-crafted write cannot exceed it.
+    match /participants/{pid} {
+      allow read: if true;
+      allow create, delete: if isStaff();
+      allow update: if isStaff()
+                    || (isHouse()
+                        && resource.data.houseId == refId()
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["eventCounts"])
+                        && (limits().overallMax == null
+                            || request.resource.data.eventCounts.overall <= limits().overallMax));
+    }
+
+    // ── Registrations ────────────────────────────────────────────────
+    // NOT public: an entry names the participants behind a code letter, so
+    // exposing it would defeat blind judging. Judges never read this.
+    match /registrations/{regId} {
+      allow read: if isStaff() || (isHouse() && resource.data.houseId == refId());
+
+      allow create: if isStaff()
+                    || (isHouse()
+                        && request.resource.data.houseId == refId()
+                        && request.resource.data.codeLetter == ""
+                        && registrationOpen(request.resource.data.eventId));
+
+      // A House Manager may withdraw only before code letters are assigned.
+      allow delete: if isStaff()
+                    || (isHouse() && resource.data.houseId == refId() && resource.data.codeLetter == "");
+
+      allow update: if isStaff();
+    }
+
+    function registrationOpen(eventId) {
+      return eventWindowOpen(eventDoc(eventId));
+    }
+    function eventWindowOpen(ev) {
+      return (
+        (ev.registrationStart == null
+          ? (settings().registrationWindow.start == null
+             || request.time >= timestampOf(settings().registrationWindow.start))
+          : request.time >= timestampOf(ev.registrationStart))
+      ) && (
+        (ev.registrationEnd == null
+          ? (settings().registrationWindow.end == null
+             || request.time <= timestampOf(settings().registrationWindow.end))
+          : request.time <= timestampOf(ev.registrationEnd))
+      );
+    }
+    // Windows are stored as epoch milliseconds so they survive JSON export.
+    function timestampOf(ms) {
+      return timestamp.value(ms);
+    }
+
+    // ── Judging ──────────────────────────────────────────────────────
+    // A judge's view of an event. For a blind event this document contains
+    // code letters only — the names are not merely hidden in the interface,
+    // they are never written here in the first place.
+    match /judgingEntries/{eventId} {
+      allow read: if isStaff() || (isJudge() && assignedToEvent(eventId));
+      allow write: if isStaff();
+    }
+
+    match /judgeAssignments/{id} {
+      allow read: if isStaff() || (isJudge() && resource.data.judgeUid == request.auth.uid);
+      allow write: if isStaff();
+    }
+
+    match /scores/{scoreId} {
+      allow read: if isStaff() || (isJudge() && resource.data.judgeUid == request.auth.uid);
+
+      // A judge may write only their own score, only for an event they are
+      // assigned to, and only a number inside the fest's score scale.
+      allow create, update: if isStaff()
+                            || (isJudge()
+                                && request.resource.data.judgeUid == request.auth.uid
+                                && assignedToEvent(request.resource.data.eventId)
+                                && request.resource.data.score is number
+                                && request.resource.data.score >= 0
+                                && request.resource.data.score <= settings().scoreScale);
+
+      allow delete: if isStaff()
+                    || (isJudge() && resource.data.judgeUid == request.auth.uid);
+    }
+
+    // Absence is its own document rather than a field on the registration,
+    // so a judge can mark it without being able to read or alter the entry.
+    match /entryFlags/{flagId} {
+      allow read: if isStaff() || isJudge();
+      allow write: if isStaff()
+                   || (isJudge() && assignedToEvent(
+                        request.method == "delete" ? resource.data.eventId : request.resource.data.eventId));
+    }
+
+    // ── Results ──────────────────────────────────────────────────────
+    // Staff-only. The public never reads this collection; it reads the
+    // publicResults snapshots instead.
+    //
+    // This is where Publish is enforced as Admin-only: a Co-Admin may
+    // create, finalize and stage, but any write that sets publishStatus to
+    // "Published" is rejected unless the caller is an Admin.
+    match /results/{eventId} {
+      allow read: if isStaff();
+      allow create: if isStaff() && request.resource.data.publishStatus != "Published";
+      allow update: if isStaff()
+                    && (isAdmin() || request.resource.data.publishStatus != "Published");
+      allow delete: if isAdmin();
+    }
+
+    // ── Public snapshots ─────────────────────────────────────────────
+    // Everything the public sees, pre-built. Small, cheap to read, and the
+    // only collections a signed-out visitor ever touches.
+    match /publicResults/{eventId} {
+      allow read: if true;
+      allow write: if isStaff();
+    }
+    match /publicLeaderboard/{docId} {
+      allow read: if true;
+      allow write: if isStaff();
+    }
+    match /publicSchedule/{docId} {
+      allow read: if true;
+      allow write: if isStaff();
+    }
+    // Written by staff on publish, and by a House Manager when they
+    // register one of their own participants.
+    match /participantPublic/{pid} {
+      allow read: if true;
+      allow write: if isStaff() || isHouse();
+    }
+
+    match /logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if signedIn();
+      allow update, delete: if false;
+    }
+
+    // Anything not named above is denied.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

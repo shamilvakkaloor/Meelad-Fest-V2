@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Scoring tests</title>
+<link rel="stylesheet" href="./css/styles.css">
+</head>
+<body>
+<div class="wrap">
+  <h1>Scoring tests</h1>
+  <p class="hint">Open this file in a browser after any change to the scoring rules. No Firebase connection is needed — these test pure logic only.</p>
+  <div id="out"></div>
+</div>
+
+<script type="module">
+import { gradeFor, denseRank, computeResults, finalizeBlockers, aggregate,
+         studentScore, rankLeaderboard, averageOf } from "./js/domain/scoring.js";
+import { checkCaps, shortfalls, applyCounts } from "./js/domain/limits.js";
+import { codeLetterAt } from "./js/domain/constants.js";
+
+const out = document.getElementById("out");
+let pass = 0, fail = 0;
+
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual), e = JSON.stringify(expected);
+  const ok = a === e;
+  ok ? pass++ : fail++;
+  const row = document.createElement("div");
+  row.className = "notice notice-" + (ok ? "ok" : "danger");
+  row.textContent = (ok ? "PASS  " : "FAIL  ") + name + (ok ? "" : `  — got ${a}, expected ${e}`);
+  out.appendChild(row);
+}
+
+const TH = { aMin: 85, bMin: 70, cMin: 50 };
+const GP = { A: 5, B: 3, C: 1, Without: 0 };
+const RP = { 1: 10, 2: 6, 3: 3 };
+
+/* Grades */
+check("90% is an A", gradeFor(90, TH), "A");
+check("85% is exactly an A", gradeFor(85, TH), "A");
+check("84.9% falls to B", gradeFor(84.9, TH), "B");
+check("50% is exactly a C", gradeFor(50, TH), "C");
+check("49% is Without", gradeFor(49, TH), "Without");
+check("0% is Without, not Absent", gradeFor(0, TH), "Without");
+
+/* Dense ranking */
+check("ties share a rank and the next score follows on",
+  denseRank([{ averageScore: 90 }, { averageScore: 90 }, { averageScore: 80 }]).map(r => r.rank),
+  [1, 1, 2]);
+check("distinct scores rank consecutively",
+  denseRank([{ averageScore: 70 }, { averageScore: 90 }, { averageScore: 80 }]).map(r => r.rank),
+  [1, 2, 3]);
+
+/* Averages */
+check("average of three judges", averageOf([80, 90, 100]), 90);
+check("no scores gives null, not zero", averageOf([]), null);
+
+/* Full computation */
+const entries = [
+  { regId: "a", houseId: "h1", participantIds: ["p1"], codeLetter: "A", scores: [90, 92], isAbsent: false },
+  { regId: "b", houseId: "h2", participantIds: ["p2"], codeLetter: "B", scores: [60, 62], isAbsent: false },
+  { regId: "c", houseId: "h1", participantIds: ["p3"], codeLetter: "C", scores: [30, 30], isAbsent: false },
+  { regId: "d", houseId: "h2", participantIds: ["p4"], codeLetter: "D", scores: [], isAbsent: true }
+];
+const res = computeResults(entries, { scoreScale: 100, thresholds: TH, rankPoints: RP, gradePoints: GP });
+const byCode = Object.fromEntries(res.map(r => [r.codeLetter, r]));
+
+check("winner gets rank points plus grade points", byCode.A.totalPoints, 15);
+check("second place grade C", byCode.B.grade, "C");
+check("second place totals rank 6 plus grade 1", byCode.B.totalPoints, 7);
+check("a low score is graded Without", byCode.C.grade, "Without");
+check("Without keeps its rank points", byCode.C.totalPoints, 3);
+check("Without scores zero grade points", byCode.C.gradePoints, 0);
+check("absent entry is graded Absent", byCode.D.grade, "Absent");
+check("absent entry scores nothing", byCode.D.totalPoints, 0);
+check("absent entry takes no rank", byCode.D.rank, null);
+check("absent entry does not consume a rank slot", byCode.C.rank, 3);
+
+/* Finalize guard */
+check("an entry with no score and no absence blocks finalize",
+  finalizeBlockers([{ regId: "x", codeLetter: "X", scores: [], isAbsent: false }]), ["X"]);
+check("an absent entry does not block finalize",
+  finalizeBlockers([{ regId: "x", codeLetter: "X", scores: [], isAbsent: true }]), []);
+
+/* House vs participant point rules */
+const events = [
+  { id: "e1", eventClass: "categoryIndividual" },
+  { id: "e2", eventClass: "categoryGroup" }
+];
+const results = [
+  { id: "e1", entries: [{ houseId: "h1", participantIds: ["p1"], totalPoints: 15 }] },
+  { id: "e2", entries: [{ houseId: "h1", participantIds: ["p1", "p2", "p3", "p4"], totalPoints: 15 }] }
+];
+const agg = aggregate(events, results, [{ id: "h1", adjustmentPoints: 0 }]);
+check("a four-member group win credits the house once, not four times",
+  agg.housePoints.h1, 30);
+check("each group member is credited the full entry points in their own pool",
+  agg.participants.p2.categoryGroupPoints, 15);
+check("individual points land in the individual pool",
+  agg.participants.p1.categoryIndividualPoints, 15);
+
+/* Leaderboard */
+const pools = { categoryIndividualPoints: 15, categoryGroupPoints: 15, generalIndividualPoints: 0, generalGroupPoints: 0 };
+check("group points are excluded by default",
+  studentScore(pools, { includeCategoryGroupPoints: false }), 15);
+check("group points count once toggled on",
+  studentScore(pools, { includeCategoryGroupPoints: true }), 30);
+check("a tie is broken by the first listed pool",
+  rankLeaderboard([
+    { name: "X", total: 10, pools: { categoryGroupPoints: 2 } },
+    { name: "Y", total: 10, pools: { categoryGroupPoints: 8 } }
+  ], ["categoryGroupPoints"]).map(r => r.name),
+  ["Y", "X"]);
+
+/* Caps */
+const LIM = {
+  overallMax: 3, overallMin: 2,
+  categoryIndividual: { splitByStage: true, onStageMax: 1, offStageMax: 2 },
+  categoryGroup: { max: null, min: 1 }
+};
+const ev = { eventClass: "categoryIndividual", stage: "onStage" };
+check("under the cap is allowed", checkCaps({ overall: 0 }, ev, LIM), null);
+check("at the stage cap is blocked",
+  checkCaps({ overall: 1, "categoryIndividual.onStage": 1 }, ev, LIM)?.includes("on-stage"), true);
+check("registering increments both the overall and stage counters",
+  applyCounts({}, ev, LIM, +1), { overall: 1, categoryIndividual: 1, "categoryIndividual.onStage": 1 });
+check("a shortfall is reported against a configured minimum",
+  shortfalls({ overall: 1 }, LIM).map(s => s.key), ["overall", "categoryGroup"]);
+
+/* Code letters */
+check("code letters continue past Z", [codeLetterAt(0), codeLetterAt(25), codeLetterAt(26)], ["A", "Z", "AA"]);
+
+const summary = document.createElement("div");
+summary.className = "notice notice-" + (fail ? "danger" : "ok");
+summary.style.fontWeight = "600";
+summary.textContent = `${pass} passed, ${fail} failed`;
+out.prepend(summary);
+</script>
+</body>
+</html>
